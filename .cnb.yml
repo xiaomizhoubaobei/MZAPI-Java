@@ -1,0 +1,151 @@
+$:
+    vscode:
+        - docker:
+            image: docker.cnb.cool/xmzzuzhi/cnb-docker/java:0.0.1
+          imports:
+            - https://cnb.cool/XMZZUZHI/key/-/blob/main/Claude.yml
+          runner:
+            cpus: 32
+          services:
+            - vscode
+            - docker
+          stages:
+              - name: 授予install_gpg_keys.sh权限
+                script:
+                    - chmod +x /workspace/install_gpg_keys.sh
+              - name: 安装claude CLI
+                script:
+                    - npm install -g @anthropic-ai/claude-code
+                    - echo "claude CLI安装完成"
+              - name: 安装qwen CLI
+                script:
+                    - npm install -g @qwen-code/qwen-code@latest
+                    - echo "qwen CLI安装完成"
+              - name: 安装CodeBuddy CLI
+                script:
+                    - npm install -g @tencent-ai/codebuddy-code
+                    - echo "CodeBuddy CLI安装完成"
+              - name: 安装Qoder CLI
+                script:
+                  - curl -fsSL https://qoder.com/install | bash
+                  - echo "Qoder CLI安装完成"
+              - name: 安装OpenViking
+                script:
+                    - uv tool install openviking --upgrade
+                    - echo "OpenViking安装完成"
+              - name: 安装sudo更新APT源
+                script:
+                    - sudo apt-get update
+                    - sudo apt-get install -y lsof net-tools jq
+                    - echo "依赖完成"
+              - name: 安装Git LFS
+                script:
+                    - sudo apt-get install -y git-lfs
+                    - git lfs install
+                    - echo "Git LFS安装完成"
+              - name: 恢复OpenViking记忆并启动
+                # 恢复上次流水线产物到本环境，再启动 server 供 agent 使用。
+                script:
+                    - |
+                      set -e
+                      # CNB 工作区注入 TENCENT_SECRET_ID/KEY，映射为 tccli 读取的 TENCENTCLOUD_ 前缀
+                      export TENCENTCLOUD_SECRET_ID="${TENCENT_SECRET_ID}" TENCENTCLOUD_SECRET_KEY="${TENCENT_SECRET_KEY}"
+                      mkdir -p /root/.openviking/data
+                      # ov.conf 不随快照走：从工作区注入的 DASHSCOPE_API_KEY 现场生成
+                      # （ov.conf 不支持 ${VAR} 展开，只能由 shell 展开写入）
+                      KEY="${DASHSCOPE_API_KEY}"
+                      printf '{\n  "service_name": "openviking-server",\n  "storage": {\n    "workspace": "/root/.openviking/data",\n    "vectordb": { "name": "context", "backend": "local" },\n    "agfs": { "backend": "local" }\n  },\n  "embedding": {\n    "dense": {\n      "provider": "dashscope",\n      "model": "qwen3.7-text-embedding",\n      "api_key": "%s",\n      "dimension": 1024,\n      "input": "text"\n    }\n  },\n  "vlm": {\n    "provider": "dashscope",\n    "model": "qwen-plus",\n    "api_key": "%s"\n  }\n}\n' "${KEY}" "${KEY}" > /root/.openviking/ov.conf
+                      chmod 600 /root/.openviking/ov.conf
+                      # 注意：tccli cos download 失败（如 NoSuchResource）时退出码仍为 0，
+                      # 不能以退出码判断成败，必须以本地文件是否存在为准。
+                      tccli cos download --bucket openviking-snapshots-1329111128 --region ap-guangzhou \
+                          --cos_key ${CNB_REPO_NAME}/agfs.tar.gz --local_path /tmp/agfs.tar.gz >/dev/null 2>&1 || true
+                      if [ -s /tmp/agfs.tar.gz ]; then
+                        tar xzf /tmp/agfs.tar.gz -C /root/.openviking/data/
+                        echo "已恢复上次流水线记忆产物"
+                      else
+                        rm -f /tmp/agfs.tar.gz
+                        echo "无历史快照，跳过恢复（首次流水线）"
+                      fi
+                      nohup openviking-server --host 127.0.0.1 --port 1933 \
+                        > /root/.openviking/server.log 2>&1 < /dev/null &
+                      SERVER_PID=$!
+                      # 轮询 /ready（上限 120 秒）替代硬编码 sleep，
+                      # 避免大快照冷启动超时被误杀；进程提前退出则立即失败。
+                      # 注意：comm 最多 15 字符，17 字符的进程名会被截断，
+                      # pgrep -x 零匹配；pgrep -f 又会把含该字面量的本脚本
+                      # 自身进程匹配进来，故直接记 PID 用 kill -0 探活。
+                      READY=0
+                      for i in $(seq 1 60); do
+                        curl -sf http://127.0.0.1:1933/ready >/dev/null 2>&1 && { READY=1; break; }
+                        if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
+                        sleep 2
+                      done
+                      if [ "$READY" != "1" ]; then
+                        echo "❌ OpenViking 启动失败（等待 $((i*2)) 秒未就绪）"
+                        echo "--- server.log 全文 ---"
+                        cat /root/.openviking/server.log
+                        echo "--- 进程状态 ---"
+                        ps aux | grep -E '[o]penviking' || echo "（openviking-server 进程已不存在）"
+                        echo "--- dmesg 尾部（查 OOM/段错误）---"
+                        dmesg 2>/dev/null | tail -20 || true
+                        exit 1
+                      fi
+                      # ov CLI 自检语言与配置：容器每轮重建、ovcli.conf 不随快照走，
+                      # 全新环境直接跑 ov reindex 会因缺显示语言/缺 ovcli.conf 退出码 2。
+                      ov language zh-CN
+                      ov config add custom --name local --url http://127.0.0.1:1933 --activate
+                      # reindex 依赖 server 在线，放在 ready 之后重建向量索引
+                      ov reindex viking://user/default/memories --wait true
+                      # 写入侧接线：给 Claude Code 接 OpenViking MCP（写入通道）。
+                      # 无此步骤 agent 只会零写入，快照永远为空。
+                      # 必须带 --transport http：缺省时 URL 被当 stdio 命令 spawn，
+                      # 启动即 ENOENT，MCP 静默失效（快照写入通道仍是通的，
+                      # 但 Claude Code 侧连不上，只能 ov CLI 兜底写入）。
+                      claude mcp add --transport http openviking http://127.0.0.1:1933/mcp 2>/dev/null || true
+                      echo "OpenViking server 就绪，索引已重建，MCP 已接线"
+          endStages:
+            - name: 同步OpenViking记忆到COS
+              # 工作区结束时停服→打包 AGFS→上传专用桶，下次启动据此恢复记忆产物。
+              script:
+                - |
+                  set -e
+                  # 凭证映射同恢复 stage
+                  export TENCENTCLOUD_SECRET_ID="${TENCENT_SECRET_ID}" TENCENTCLOUD_SECRET_KEY="${TENCENT_SECRET_KEY}"
+                  # 引号拼接拆断字面量，避免 pkill 匹配到本脚本自身命令行
+                  PAT='openviking''-server'
+                  pkill -f "$PAT" 2>/dev/null || true
+                  sleep 3
+                  # 守卫用真校验：server 构造时会无条件生成整棵目录标记树
+                  # （.abstract.md/.overview.md/soul.md 均为非空），目录存在且有文件
+                  # 都不等于有记忆；只数用户真实记忆（排除点前缀标记与 soul.md）。
+                  MEM_COUNT=$(find /root/.openviking/data/viking -name '*.md' -size +0c ! -name '.*' ! -name 'soul.md' 2>/dev/null | wc -l)
+                  if [ "$MEM_COUNT" -gt 0 ]; then
+                    tar czf /tmp/agfs.tar.gz -C /root/.openviking/data viking
+                  else
+                    echo "无记忆产物（${MEM_COUNT} 个文件），跳过打包"
+                    exit 0
+                  fi
+                  tccli cos upload --bucket openviking-snapshots-1329111128 --region ap-guangzhou \
+                    --local_path /tmp/agfs.tar.gz \
+                    --cos_key ${CNB_REPO_NAME}/agfs.tar.gz
+                  echo "记忆快照已同步到COS"
+
+main:
+      push:
+        - services:
+            - docker
+          imports:
+            - https://cnb.cool/XMZZUZHI/key/-/blob/main/Github.yml
+          stages:
+            - name: 同步到GitHub
+              image: tencentcom/git-sync
+              settings:
+                target_url: https://github.com/xiaomizhoubaobei/mzapi-java.git
+                auth_type: https
+                username: ${GIT_USERNAME}
+                password: ${GIT_ACCESS_TOKEN}
+                branch: main
+                git_user: ${GIT_USERNAME}
+                git_email: ${GIT_EMAIL}
+                force: true
